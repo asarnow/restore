@@ -7,7 +7,7 @@
 import tensorflow as tf
 
 from keras import backend as K
-from keras.optimizers import Adam
+from tensorflow.keras.optimizers import Adam
 
 from tqdm import tqdm
 

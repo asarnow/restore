@@ -19,6 +19,7 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 import numpy as np
 import tensorflow as tf
+import tensorflow_io as tfio
 
 from keras.layers import Add
 from keras.layers import Conv2D
@@ -35,8 +36,7 @@ from keras.models import load_model
 from keras.callbacks import LearningRateScheduler
 from keras.callbacks import ModelCheckpoint
 from keras.callbacks import TensorBoard
-from keras.utils.io_utils import HDF5Matrix
-from keras.utils import Sequence
+from tensorflow.keras.utils import Sequence
 
 from external.weightnorm import AdamWithWeightnorm
 
@@ -101,7 +101,7 @@ def unet(kernel_size=3, filters=24, expansion=1.5, layers=5, acti='relu'):
         """ Upsample the feature maps with the depth-to-space operation.
         This operation is also sometimes called 'subpixel convolution' """
         n = Conv2D(f*4, 1, activation=acti)(n)
-        n = Lambda(lambda x: tf.depth_to_space(x, 2))(n)
+        n = Lambda(lambda x: tf.nn.depth_to_space(x, 2))(n)
         return n
 
     # Input layer
@@ -197,7 +197,7 @@ def waunet(layers=3, blocks_per_layer=4, expansion=4):
         n = Conv2D(f*4, 1, padding='same')(n)
         n = Activation('relu')(n)
         n = wa_block(n, f*4, e, k)
-        n = Lambda(lambda x: tf.depth_to_space(x, 2))(n)
+        n = Lambda(lambda x: tf.nn.depth_to_space(x, 2))(n)
         return n
 
     # Input layer
@@ -261,8 +261,8 @@ class SampleGenerator(Sequence):
     inputs and outputs. Compatible with 'fit_generator' in Keras """
 
     def __init__(self, training_data, batch_size=10):
-        self.even = HDF5Matrix(training_data, 'even')
-        self.odd = HDF5Matrix(training_data, 'odd')
+        self.even = tfio.IODataset.from_hdf5(training_data, dataset='even')
+        self.even = tfio.IODataset.from_hdf5(training_data, dataset='odd')
         self.batch_size = batch_size
         self.n_data, self.n_x, self.n_y, self.n_channels = self.even.shape
 

@@ -45,7 +45,6 @@ from restore.model import SampleGenerator
 from restore.model import Schedule
 from restore.model import get_callbacks
 
-from external.memory_saving_gradients import gradients_memory
 from keras import backend as K
 
 def main(args):
@@ -94,7 +93,7 @@ def main(args):
                               number_of_epochs, learning_rate)
 
     # Turn on memory saving gradients
-    K.__dict__["gradients"] = gradients_memory
+    # K.__dict__["gradients"] = gradients_memory
     
     # Train with the 'fit_generator' method from Keras
     history = nn.fit_generator(
