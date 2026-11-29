@@ -1,55 +1,115 @@
 # UCSF restore
 
-`restore` is a program for denoising cryogenic electron microscopy images with a convolutional neural network. 
+`restore` denoises cryogenic electron microscopy images with a convolutional
+neural network. The network is trained on your own data: pairs of images of
+the same field, made by summing the even and the odd movie frames, teach it to
+separate signal from noise without any clean reference
+([Palovcak et al., IUCrJ 2021](https://doi.org/10.1107/S2052252520013184)).
+
 ![Restored proteasomes](https://github.com/eugenepalovcak/restore/blob/master/proteasomes_restored.png)
 
-## Requirements
-`restore` requires a Linux system with an NVIDIA GPU. 
-[MotionCor2](https://msg.ucsf.edu/software) is recommended for generating the training data. 
+## Installation
 
-## Installation for Linux
+`restore` needs Python 3.10 or newer and [PyTorch](https://pytorch.org). It
+runs on NVIDIA GPUs (CUDA), Apple silicon (Metal) and, slowly, on CPUs.
 
-Working on a simpler installation. For the time being:
-
-1. Make sure the [NVIDIA](https://www.nvidia.com/Download/index.aspx?lang=en-us) driver is up-to-date. (Must be >410)
-2. [Install Miniconda3](https://conda.io/projects/conda/en/latest/user-guide/install/linux.html) (or Anaconda) if necessary. 
-3. Make sure [git](https://git-scm.com/download/linux) is installed.
-4. Download the package and navigate into the directory:
 ```bash
+conda create -n restore -c conda-forge python=3.12 pytorch
+conda activate restore
 git clone https://github.com/eugenepalovcak/restore
-cd restore
-```
-5. Create a conda python environment that contains the required dependencies. This step may take a few minutes.
-```bash
-conda env create -f restore.yml
-conda activate restore
-```
-6. Now install Daniel Asarnow's `pyem` library for cryo-EM data processing
-```bash
-git clone https://github.com/asarnow/pyem.git
-pip install ./pyem
-```
-7. Now, install  `restore`:
-```bash
-pip install .
-```
-and append the `restore` directory to the `PATH` variable in your `.bashrc` file:
-```bash
-restore_directory=`pwd`
-echo 'export PATH=DIR:$PATH' | sed "s#DIR#${restore_directory}#" >> ~/.bashrc
-```
-Make sure you use '>>' and not '>' or you'll overwrite your bashrc instead appending to it! 
-Source the `.bashrc` and you should be good to go!
-```bash
-source ~/.bashrc
-```
-8. Whenever you want to run `restore`, you simply need to activate the `restore` python environment:
-```bash
-conda activate restore
-```
-and you should be able to run the executables `train.py` and `denoise.py`
-When you're done using `restore`, you can deactivate the environment:
-```bash
-conda deactivate
+pip install ./restore
 ```
 
+This installs the `restore` command and Daniel Asarnow's
+[pyem](https://github.com/asarnow/pyem), which handles STAR files and CTFs.
+For CUDA, install the PyTorch build that matches your driver; see the PyTorch
+website.
+
+## Usage
+
+Run every command from the directory that the paths in your STAR files are
+relative to (the RELION project directory). `restore <command> --help` lists
+all options.
+
+### 1. Prepare training data
+
+You need a micrograph STAR file with CTF parameters and, beside each
+micrograph, its even and odd half-sums. MotionCor2 writes these with
+`-SplitSum 1`, as `*_DW.mrc`, `*_EVN.mrc` and `*_ODD.mrc`. A few hundred
+micrographs are enough.
+
+```bash
+restore prepare micrographs.star -o patches.h5 --max-resolution 4.5
+```
+
+`--max-resolution` sets the finest detail the model restores. Images are
+binned so that this is the Nyquist frequency. If your half-sums are named
+differently, give the three tags with `--halves FULL,EVEN,ODD`.
+
+### 2. Train
+
+```bash
+restore train patches.h5 -o model.pt
+```
+
+The defaults (100 epochs of 500 batches) follow the paper. The model file is
+updated after every epoch and records the resolution and CTF settings of the
+training data, so the commands below need no further settings.
+
+### 3. Denoise micrographs
+
+```bash
+restore denoise micrographs.star -m model.pt -o Denoised
+```
+
+Denoised micrographs go to `Denoised/` with a STAR file that points at them.
+They have the size and pixel size of the originals. Micrographs are processed
+in overlapping tiles, so GPU memory does not depend on their size; lower
+`--tile` or `--batch-size` if memory runs out.
+
+- `--flip-back` undoes the phase flip, for programs that do their own CTF
+  correction (RELION, cryoSPARC, cisTEM).
+- `--merge` fills frequencies beyond the model's resolution with the original
+  noisy image instead of leaving them empty.
+
+### 4. Denoise particles
+
+```bash
+restore particles particles.star -m model.pt -o DenoisedParticles --flip-back
+```
+
+This denoises extracted particle stacks with a model trained on micrographs,
+one box at a time, and writes new stacks and a STAR file. It needs far less
+memory than denoising whole micrographs. Use the result for picking,
+classification and inspection; reconstruct from the original particles (see
+the paper).
+
+### 5. Measure the improvement
+
+```bash
+restore snr micrographs.star -m model.pt -o snr.star
+```
+
+This estimates the signal-to-noise ratio before and after denoising from the
+even/odd half-sums, and the bias the denoiser introduces. Per-micrograph
+values go to `snr.star` and per-frequency curves to `snr_spectra.npz`.
+
+## Changes from version 0.1
+
+Version 0.1 used TensorFlow 1 and three scripts (`train.py`, `denoise.py`,
+`measure_snr.py`). Models trained with it cannot be loaded and must be
+retrained. Besides the new command, a few things behave differently:
+
+- Training and denoising now filter images identically, with a true band-pass.
+- Phase shifts from phase plates are read from the STAR file.
+- Output goes to a directory you name; inputs are never overwritten.
+- Denoised images are on the intensity scale of the input, not z-scored.
+- Training rotates, flips and swaps patch pairs at random (`--no-augment`
+  turns this off).
+
+## Development
+
+```bash
+pip install -e ".[test]"
+pytest
+```

@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "restore"
+dynamic = ["version"]
+description = "A CNN for denoising cryo-EM images"
+readme = "README.md"
+license = { text = "GPL-3.0-or-later" }
+authors = [
+    { name = "Eugene Palovcak", email = "eugene.palovcak@gmail.com" },
+    { name = "Daniel Asarnow" },
+]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "scipy",
+    "pandas",
+    "torch>=2.1",
+    "mrcfile",
+    "h5py",
+    "tqdm",
+    "pyem @ git+https://github.com/asarnow/pyem.git",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.urls]
+Homepage = "https://github.com/eugenepalovcak/restore"
+
+[project.scripts]
+restore = "restore.cli:main"
+
+[tool.setuptools]
+packages = ["restore"]
+
+[tool.setuptools.dynamic]
+version = { attr = "restore.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
