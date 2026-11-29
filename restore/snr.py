@@ -22,14 +22,14 @@
 # Noise is independent between halves, so cross terms between halves
 # keep only what the halves share.
 import logging
-import numpy as np
 import pandas as pd
+import torch
 from tqdm import tqdm
 from pyem.star import Relion
 from restore import image
-from restore.denoise import check_ctf, denoise_tiled, pixel_size, read_mic
+from restore.denoise import check_ctf, denoise_tiled, filters, norm_window, pixel_size, prefetch
 from restore.preprocess import preprocess
-from restore.train import WINDOW, half_paths
+from restore.train import WINDOW, half_paths, read_pair
 
 log = logging.getLogger(__name__)
 
@@ -39,28 +39,28 @@ VAR_ND = "restoreNoiseVarianceDenoised"
 VAR_B = "restoreBiasVariance"
 SNR_N = "restoreSnrNoisy"
 SNR_D = "restoreSnrDenoised"
+SER = "restoreSignalToError"
+VARIANCES = (VAR_S, VAR_NN, VAR_ND, VAR_B)
 
 
 def cov(x, y):
     """Covariance of two images (eq. 14)."""
-    return np.mean((x - x.mean()) * (y - y.mean()))
+    return ((x - x.mean()) * (y - y.mean())).mean()
 
 
-def ring_cov(window, apix):
+def ring_cov(window, apix, device="cpu"):
     """Returns a function giving the covariance of two images in each
     Fourier ring (eq. 24), averaged over window x window patches, and the
     ring frequencies in 1/Å."""
-    s, _ = image.freq_grid((window, window), 1.)
-    ring = np.round(s * window).astype(int).ravel()
+    ring = image.ring_index(window, device)
     keep = window // 2  # Rings beyond Nyquist are incomplete.
-    count = np.bincount(ring)[:keep]
 
     def f(x, y):
         fx, fy = (image.rfft2(image.patches(a, window)) for a in (x, y))
-        power = (fx * fy.conj()).real.mean(axis=0) / window ** 2
-        return np.bincount(ring, weights=power.ravel())[:keep] / count
+        power = (fx * fy.conj()).real.mean(dim=0) / window ** 2
+        return image.ring_mean(power, ring, keep)
 
-    return f, np.arange(keep) / (window * apix)
+    return f, torch.arange(keep) / (window * apix)
 
 
 def variances(m1, m2, d1, d2, cov=cov):
@@ -69,43 +69,57 @@ def variances(m1, m2, d1, d2, cov=cov):
     The total variance of a pair is taken as the geometric mean of the two
     halves. var(B) follows from cov(D1, D2) = var(S + B) and
     cov(M1, D2) = var(S) + cov(S, B); the cross term is averaged over both
-    assignments of the halves.
+    assignments of the halves. var(Nd) + var(B) is the mean squared error of
+    a denoised image against the unknown signal.
     `cov` may be any covariance estimator, e.g. one from ring_cov.
     """
     var_s = cov(m1, m2)
-    var_nn = np.sqrt(cov(m1, m1) * cov(m2, m2)) - var_s
+    var_nn = (cov(m1, m1) * cov(m2, m2)).sqrt() - var_s
     cov_d = cov(d1, d2)
-    var_nd = np.sqrt(cov(d1, d1) * cov(d2, d2)) - cov_d
+    var_nd = (cov(d1, d1) * cov(d2, d2)).sqrt() - cov_d
     var_b = cov_d + var_s - (cov(m1, d2) + cov(m2, d1))
     return var_s, var_nn, var_nd, var_b
 
 
-def measure_snr(df, model, meta, halves, **tiling):
+def measure_snr(df, model, meta, halves, deconvolve=False, tile=512, overlap=64, batch_size=4,
+                **kwargs):
     """Denoise the even and odd half-sums of each micrograph and estimate
     signal, noise and bias, overall and per Fourier ring.
 
     Returns a table with one row per micrograph, and a dict of arrays with
     the ring frequencies ('frequency', 1/Å) and the four spectral variances,
-    each (micrographs, rings). Estimates are made at the model's pixel size,
-    on the normalized images the network sees.
+    each (micrographs, rings). Estimates are made at the model's pixel size
+    on the band-passed input, whatever normalization the model uses, and
+    are given as fractions of the variance of a noisy half-sum, so that
+    models and micrographs can be compared. With `deconvolve`, noisy
+    and denoised images are compared after deconvolution (see
+    denoise.filters). Keyword arguments go to denoise_batch.
     """
-    check_ctf(df, meta)
+    check_ctf(df, meta, deconvolve=deconvolve)
     pairs = half_paths(df, halves)
     res = meta["max_resolution"]
+    device = next(model.parameters()).device
     rows, spectra = [], []
-    for (_, row), pair in tqdm(zip(df.iterrows(), pairs), desc="Measuring", total=len(df)):
-        noisy, denoised = [], []
-        for path in pair:
-            img, header_apix = read_mic(path)
-            apix = pixel_size(row, header_apix)
-            sign = image.ctf_sign(img.shape, apix, row) if meta["phaseflip"] else None
-            x, _, _ = preprocess(img, apix, res, sign=sign)
-            noisy.append(x.astype(np.float64))
-            denoised.append(denoise_tiled(model, x, **tiling).astype(np.float64))
-        v = variances(*noisy, *denoised)
-        rows.append((row[Relion.MICROGRAPH_NAME],) + v + (v[0] / v[1], v[0] / v[2]))
-        rcov, freq = ring_cov(WINDOW, apix * img.shape[0] / x.shape[0])
-        spectra.append(variances(*noisy, *denoised, cov=rcov))
-    table = pd.DataFrame(rows, columns=[Relion.MICROGRAPH_NAME, VAR_S, VAR_NN, VAR_ND, VAR_B, SNR_N, SNR_D])
-    spectra = dict(zip((VAR_S, VAR_NN, VAR_ND, VAR_B), np.array(spectra).transpose(1, 0, 2)))
-    return table, dict(frequency=freq, **spectra)
+    images = tqdm(zip(df.iterrows(), prefetch(read_pair, pairs)), desc="Measuring", total=len(df))
+    for (_, row), (x, header_apix) in images:
+        apix = pixel_size(row, header_apix)
+        p = image.ctf_params(row) if meta["ctf"] != "none" else None
+        shape = x.shape[-2:]
+        pre, _ = filters(meta, shape, apix, p, device)
+        x, stats, _ = preprocess(torch.from_numpy(x).to(device), apix, res, corr=pre,
+                                 window=norm_window(meta))
+        apix_bin = tuple(apix * n / m for n, m in zip(shape, x.shape[-2:]))
+        d = torch.stack([denoise_tiled(model, h, tile, overlap, batch_size, **kwargs) for h in x])
+        noisy, denoised = (image.denormalize(a, stats) for a in (x, d))
+        if deconvolve:
+            w = image.ctf_filter(x.shape[-2:], apix_bin, p, "wiener", meta["ssnr"], device).abs()
+            noisy, denoised = (image.irfft2(image.rfft2(a) * w, a.shape[-2:]) for a in (noisy, denoised))
+        v = torch.stack(variances(*noisy, *denoised))
+        total = v[0] + v[1]  # Variance of a noisy half-sum: the unit of every variance reported.
+        v = (v / total).tolist()
+        rows.append([row[Relion.MICROGRAPH_NAME]] + v + [v[0] / v[1], v[0] / v[2], v[0] / (v[2] + v[3])])
+        rcov, freq = ring_cov(WINDOW, apix_bin[0], device)
+        spectra.append((torch.stack(variances(*noisy, *denoised, cov=rcov)) / total).cpu())
+    table = pd.DataFrame(rows, columns=[Relion.MICROGRAPH_NAME, *VARIANCES, SNR_N, SNR_D, SER])
+    spectra = dict(zip(VARIANCES, torch.stack(spectra).transpose(0, 1).numpy()))
+    return table, dict(frequency=freq.numpy(), **spectra)

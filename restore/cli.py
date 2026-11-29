@@ -29,8 +29,8 @@ def load(args):
     from restore.model import get_device, load_model
     device = get_device(args.device)
     model, meta = load_model(args.model, device)
-    log.info("Model for %.2f Å, %s, on %s", meta["max_resolution"],
-             "phase-flipped" if meta["phaseflip"] else "not phase-flipped", device)
+    log.info("Model for %.2f Å, CTF correction '%s', normalization '%s', on %s",
+             meta["max_resolution"], meta["ctf"], meta["norm"], device)
     return model.eval(), meta
 
 
@@ -52,16 +52,19 @@ def write_star(df, star_path, outdir):
 def prepare(args):
     from pyem import star
     from restore import train
+    from restore.model import get_device
     df = star.parse_star(args.input)
-    train.prepare(df, args.output, args.halves, args.max_resolution, phaseflip=args.phaseflip)
+    train.prepare(df, args.output, args.halves, args.max_resolution, ctf=args.ctf, norm=args.norm,
+                  validation=args.validation, seed=args.seed, device=get_device(args.device))
 
 
 def train(args):
     from restore import train
     from restore.model import get_device
-    train.train(args.input, args.output, init=args.init, epochs=args.epochs, steps=args.steps,
-                batch_size=args.batch_size, lr=args.lr, augment=args.augment, amp=args.amp,
-                device=get_device(args.device), workers=args.workers)
+    train.train(args.input, args.output, init=args.init, resume=args.resume, epochs=args.epochs,
+                steps=args.steps, batch_size=args.batch_size, lr=args.lr, loss=args.loss,
+                noise_weight=args.noise_weight, augment=args.augment, amp=args.amp,
+                device=get_device(args.device), load=args.load, workers=args.workers, seed=args.seed)
     log_gpu_memory()
     log.info("Wrote %s", args.output)
 
@@ -71,9 +74,12 @@ def denoise(args):
     from restore.denoise import denoise_micrographs
     df = star.parse_star(args.input)
     model, meta = load(args)
-    df = denoise_micrographs(df, model, meta, args.output, flip_back=args.flip_back,
-                             merge=args.merge, width=args.width, tile=args.tile,
-                             overlap=args.overlap, batch_size=args.batch_size)
+    df = denoise_micrographs(df, model, meta, args.output,
+                             halves=args.halves if args.average_halves else None,
+                             float16=args.float16, flip_back=args.flip_back,
+                             deconvolve=args.deconvolve, merge=args.merge, width=args.width,
+                             tile=args.tile, overlap=args.overlap, batch_size=args.batch_size,
+                             amp=args.amp, tta=args.tta)
     log_gpu_memory()
     write_star(df, args.input, args.output)
 
@@ -83,27 +89,31 @@ def particles(args):
     from restore.denoise import denoise_particles
     df = star.parse_star(args.input)
     model, meta = load(args)
-    if meta["phaseflip"] and not args.flip_back:
+    if meta["ctf"] == "flip" and not (args.flip_back or args.deconvolve):
         log.info("Output particles are phase-flipped; use --flip-back if downstream "
                  "programs will apply CTF correction")
     df = denoise_particles(df, model, meta, args.output, flip_back=args.flip_back,
-                           width=args.width, batch_size=args.batch_size)
+                           deconvolve=args.deconvolve, width=args.width,
+                           batch_size=args.batch_size, float16=args.float16, amp=args.amp,
+                           tta=args.tta)
     log_gpu_memory()
     write_star(df, args.input, args.output)
 
 
 def snr(args):
-    import numpy as np
     from pyem import star
-    from restore.snr import SNR_D, SNR_N, measure_snr
+    from restore.snr import SER, SNR_D, SNR_N, measure_snr
+    import numpy as np
     df = star.parse_star(args.input)
     model, meta = load(args)
-    table, spectra = measure_snr(df, model, meta, args.halves, tile=args.tile,
-                                 overlap=args.overlap, batch_size=args.batch_size)
+    table, spectra = measure_snr(df, model, meta, args.halves, deconvolve=args.deconvolve,
+                                 tile=args.tile, overlap=args.overlap, batch_size=args.batch_size,
+                                 amp=args.amp, tta=args.tta)
     out = args.output if args.output.endswith(".star") else args.output + ".star"
     star.write_star_table(out, table, table="data_snr", resort_fields=False)
     np.savez(out[:-5] + "_spectra.npz", **spectra)
-    log.info("Median SNR: %.3g noisy, %.3g denoised", table[SNR_N].median(), table[SNR_D].median())
+    log.info("Median SNR: %.3g noisy, %.3g denoised; signal-to-error %.3g",
+             table[SNR_N].median(), table[SNR_D].median(), table[SER].median())
     log.info("Wrote %s and %s", out, out[:-5] + "_spectra.npz")
 
 
@@ -116,6 +126,8 @@ def halves(text):
 
 def parser():
     import argparse
+    from restore.image import CTF_MODES
+    from restore.train import LOSSES, NORMS
     p = argparse.ArgumentParser(
         prog="restore", description="Denoise cryo-EM images with a convolutional neural network.")
     sub = p.add_subparsers(dest="command", required=True, metavar="command")
@@ -141,52 +153,93 @@ def parser():
     tiles.add_argument("--batch-size", "-b", type=int, default=4,
                        help="Tiles per forward pass (default: 4)")
 
+    run = argparse.ArgumentParser(add_help=False)
+    run.add_argument("--model", "-m", required=True, help="Trained model from `restore train`")
+    run.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True,
+                     help="Run the network in half precision on CUDA, which is faster and gives "
+                          "the same result (default: on)")
+    run.add_argument("--tta", action="store_true",
+                     help="Average the results for the 8 rotations and reflections of each "
+                          "image. Takes 8 times as long")
+    run.add_argument("--deconvolve", action="store_true",
+                     help="Deconvolve the CTF after denoising with a Wiener filter built from "
+                          "the SSNR of the training data. For models trained with --ctf flip")
+
     post = argparse.ArgumentParser(add_help=False)
-    post.add_argument("--model", "-m", required=True, help="Trained model from `restore train`")
     post.add_argument("--flip-back", action="store_true",
                       help="Undo the phase flip after denoising, for programs that apply their "
                            "own CTF correction (RELION, cryoSPARC, cisTEM)")
+    post.add_argument("--float16", action="store_true",
+                      help="Write 16-bit floating point MRC files (mode 12), half the size")
     post.add_argument("--width", type=float, default=2.,
                       help="Width in Å of the soft low-pass edge that ends at the model's "
                            "resolution limit, e.g. from 6.5 Å to 4.5 Å (default: 2)")
 
-    s = sub.add_parser("prepare", parents=[common, half],
+    s = sub.add_parser("prepare", parents=[common, gpu, half],
                        help="Cut even/odd half-sums into training patches")
     s.add_argument("input", help="Micrograph STAR file with CTF parameters")
     s.add_argument("--output", "-o", required=True, help="Training data file to write (HDF5)")
     s.add_argument("--max-resolution", "-r", type=float, default=4.5,
                    help="Finest resolution to restore, in Å. Images are Fourier-cropped to half "
                         "this pixel size (default: 4.5)")
-    s.add_argument("--no-phaseflip", dest="phaseflip", action="store_false",
-                   help="Do not correct the CTF by phase-flipping")
+    s.add_argument("--ctf", choices=CTF_MODES, default="flip",
+                   help="CTF correction before denoising: phase flipping, Wiener deconvolution "
+                        "with the SSNR measured from the half-sums, or none (default: flip)")
+    s.add_argument("--norm", choices=NORMS, default="patch",
+                   help="Intensity scaling. patch: z-score every training patch, and whole "
+                        "micrographs when denoising. global: z-score whole micrographs in both. "
+                        "local: z-score over a sliding window in both (default: patch)")
+    s.add_argument("--validation", type=float, default=0.1, metavar="FRACTION",
+                   help="Fraction of the micrographs held out for validation; they are listed "
+                        "in <output>_val.star (default: 0.1)")
+    s.add_argument("--seed", type=int, default=0, help="Seed for choosing the validation set")
     s.set_defaults(func=prepare)
 
     s = sub.add_parser("train", parents=[common, gpu], help="Train a denoising model")
     s.add_argument("input", help="Training data from `restore prepare`")
     s.add_argument("--output", "-o", required=True,
                    help="Model file to write (.pt); updated after every epoch")
-    s.add_argument("--init", "-i", help="Start from this trained model")
+    s.add_argument("--init", "-i", help="Start from the weights of this trained model")
+    s.add_argument("--resume", action="store_true",
+                   help="Continue the interrupted run that wrote the output file, up to --epochs")
     s.add_argument("--epochs", type=int, default=100, help="Number of epochs (default: 100)")
     s.add_argument("--steps", type=int, default=500, help="Batches per epoch (default: 500)")
     s.add_argument("--batch-size", "-b", type=int, default=10, help="Patches per batch (default: 10)")
     s.add_argument("--lr", type=float, default=1e-4,
                    help="Initial learning rate, halved after each quarter of training (default: 1e-4)")
+    s.add_argument("--loss", choices=LOSSES, default="l2",
+                   help="Error between output and target: squared (l2), absolute (l1), or "
+                        "squared and weighted by CTF^2 in Fourier space (ctf) (default: l2)")
+    s.add_argument("--noise-weight", type=float, default=1.,
+                   help="Weight of residual noise relative to bias in the loss. Below 1 the "
+                        "output is noisier and less biased, above 1 smoother. Values other than "
+                        "1 double the training time (default: 1)")
     s.add_argument("--no-augment", dest="augment", action="store_false",
                    help="Do not rotate, flip or swap the patch pairs at random")
-    s.add_argument("--amp", action="store_true", help="Mixed precision on CUDA: faster, less memory")
-    s.add_argument("--workers", type=int, default=2, help="Data loading processes (default: 2)")
+    s.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True,
+                   help="Mixed precision on CUDA, which takes half the time and memory "
+                        "(default: on)")
+    s.add_argument("--load", choices=("gpu", "ram", "disk"), default="gpu",
+                   help="Where to hold the training patches: on the training device, in main "
+                        "memory, or on disk for data sets that fit in neither (default: gpu)")
+    s.add_argument("--workers", type=int, default=2,
+                   help="Data loading processes with --load disk (default: 2)")
+    s.add_argument("--seed", type=int, default=0, help="Seed for initial weights and batches")
     s.set_defaults(func=train)
 
-    s = sub.add_parser("denoise", parents=[common, gpu, post, tiles], help="Denoise micrographs")
+    s = sub.add_parser("denoise", parents=[common, gpu, run, post, half, tiles], help="Denoise micrographs")
     s.add_argument("input", help="Micrograph STAR file")
     s.add_argument("--output", "-o", required=True,
                    help="Directory for denoised micrographs and their STAR file")
     s.add_argument("--merge", action="store_true",
                    help="Fill frequencies beyond the model's resolution with the noisy image "
                         "instead of zeros")
+    s.add_argument("--average-halves", action="store_true",
+                   help="Denoise the even and odd half-sums (see --halves) separately and add "
+                        "them, so the network sees the dose it was trained on")
     s.set_defaults(func=denoise)
 
-    s = sub.add_parser("particles", parents=[common, gpu, post], help="Denoise extracted particles")
+    s = sub.add_parser("particles", parents=[common, gpu, run, post], help="Denoise extracted particles")
     s.add_argument("input", help="Particle STAR file referring to particle stacks")
     s.add_argument("--output", "-o", required=True,
                    help="Directory for denoised stacks and their STAR file")
@@ -194,10 +247,9 @@ def parser():
                    help="Particles per forward pass (default: 64)")
     s.set_defaults(func=particles)
 
-    s = sub.add_parser("snr", parents=[common, gpu, half, tiles],
+    s = sub.add_parser("snr", parents=[common, gpu, run, half, tiles],
                        help="Estimate signal, noise and bias before and after denoising")
     s.add_argument("input", help="Micrograph STAR file; even/odd half-sums must exist")
-    s.add_argument("--model", "-m", required=True, help="Trained model from `restore train`")
     s.add_argument("--output", "-o", required=True,
                    help="STAR file to write; ring spectra go to <name>_spectra.npz")
     s.set_defaults(func=snr)
@@ -208,6 +260,9 @@ def main(argv=None):
     args = parser().parse_args(argv)
     logging.basicConfig(level=getattr(logging, args.loglevel.upper()),
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    import torch
+    from restore.image import threads
+    torch.set_num_threads(threads())  # Not every core of a shared node.
     try:
         args.func(args)
     except (ValueError, FileNotFoundError) as e:

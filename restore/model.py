@@ -128,18 +128,32 @@ def plain_state_dict(model):
     return state
 
 
-def save_model(path, model, **meta):
+def save_model(path, model, train=None, **meta):
     """Write weights with the architecture arguments and the preprocessing
-    settings (`meta`) the model was trained with. The file is replaced
-    atomically, so an interrupted run leaves the previous checkpoint intact."""
+    settings (`meta`) the model was trained with. `train` is the state
+    needed to resume training, if any. The file is replaced atomically, so
+    an interrupted run leaves the previous checkpoint intact."""
     tmp = f"{path}.tmp"
-    torch.save(dict(state_dict=plain_state_dict(model), hparams=model.hparams, meta=meta), tmp)
+    ckpt = dict(state_dict=plain_state_dict(model), hparams=model.hparams, meta=meta)
+    if train:
+        ckpt["train"] = train
+    torch.save(ckpt, tmp)
     os.replace(tmp, path)
+
+
+def load_checkpoint(path):
+    """The contents of a model file, on the CPU. Files of version 0.2.0
+    recorded phase-flipping as a flag and are brought up to date."""
+    ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    meta = ckpt["meta"]
+    if "phaseflip" in meta:
+        meta.update(ctf="flip" if meta.pop("phaseflip") else "none", norm="patch", window=192, ssnr=None)
+    return ckpt
 
 
 def load_model(path, device="cpu"):
     """Returns the model on `device` and the metadata saved with it."""
-    ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    ckpt = load_checkpoint(path)
     model = WAUNet(**ckpt["hparams"])
     model.load_state_dict(ckpt["state_dict"])
     return model.to(device), ckpt["meta"]
